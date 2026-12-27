@@ -82,7 +82,7 @@ test('portalRequest：网络异常被吞成结构化失败', async () => {
   expect(r.error).toContain('ECONNREFUSED')
 })
 
-test('fetchPoints：读出余额与最早到期时间', async () => {
+test('fetchPoints：读出余额与最早到期时间（转成 ISO）', async () => {
   const fetchImpl = mockFetch([jsonRes({
     code: 200,
     data: {
@@ -96,7 +96,55 @@ test('fetchPoints：读出余额与最早到期时间', async () => {
   const r = await fetchPoints(AUTH, { fetchImpl })
   expect(r.ok).toBe(true)
   expect(r.balance).toBe(1280)
-  expect(r.expiresAt).toBe('2026-11-20')
+  // magpie 只按 RFC 3339 解析到期时刻，原样的厂商字符串会被静默丢弃
+  expect(r.expiresAt).toBe('2026-11-20T00:00:00.000Z')
+})
+
+test('fetchPoints：厂商的北京时间按 +08:00 解读', async () => {
+  const fetchImpl = mockFetch([jsonRes({
+    code: 200,
+    data: {
+      pointsBalance: 100,
+      groups: [{ active: [{ balance: 100, totalQuota: 100, effectiveEnd: '2026-12-31 23:59:59' }] }],
+    },
+  })])
+  const r = await fetchPoints(AUTH, { fetchImpl })
+  expect(r.expiresAt).toBe('2026-12-31T15:59:59.000Z')
+})
+
+test('fetchPoints：逐批给出余额与各自的到期日', async () => {
+  const fetchImpl = mockFetch([jsonRes({
+    code: 200,
+    data: {
+      pointsBalance: 6100,
+      groups: [{
+        typeName: '积分福利社',
+        active: [{
+          name: '积分福利社',
+          isAggregated: true,
+          balance: 6100,
+          totalQuota: 6100,
+          effectiveEnd: '2026-12-31 23:59:59',
+          subItems: [
+            { name: '月度积分赠礼', balance: 3000, totalQuota: 3000, effectiveEnd: '2026-12-31 23:59:59' },
+            { name: '每日登录积分', balance: 100, totalQuota: 100, effectiveEnd: '2027-01-26 23:59:59' },
+            { name: '首登即赠积分礼', balance: 3000, totalQuota: 3000, effectiveEnd: '2027-03-28 03:19:41' },
+          ],
+        }],
+      }],
+    },
+  })])
+  const r = await fetchPoints(AUTH, { fetchImpl })
+  expect(r.batches.length).toBe(3)
+  // 先到期的排前面
+  expect(r.batches[0].name).toBe('月度积分赠礼')
+  expect(r.batches[0].balance).toBe(3000)
+  expect(r.batches[0].expiresAt).toBe('2026-12-31T15:59:59.000Z')
+  expect(r.batches[1].expiresAt).toBe('2027-01-26T15:59:59.000Z')
+  expect(r.batches[2].expiresAt).toBe('2027-03-27T19:19:41.000Z')
+  // 聚合项本身不再单独成批，否则会重复计算
+  expect(r.batches.some((b) => b.name === '积分福利社')).toBe(false)
+  expect(r.expiresAt).toBe('2026-12-31T15:59:59.000Z')
 })
 
 test('fetchDailyStatus：映射签到字段', async () => {
