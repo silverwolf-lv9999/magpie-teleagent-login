@@ -293,3 +293,59 @@ test('modelOfBody：坏 JSON 返回空串而不是抛', () => {
   expect(_internal.modelOfBody('')).toBe('')
   expect(_internal.modelOfBody(JSON.stringify({ model: 'chat-flash' }))).toBe('chat-flash')
 })
+
+test('usage：积分窗口带到期时刻与到期量，路由才认它', async () => {
+  const plugin = await TeleAgentLoginPlugin({})
+  const portal = {
+    code: 200,
+    data: {
+      pointsBalance: 6100,
+      groups: [{
+        typeName: '积分福利社',
+        active: [{
+          name: '积分福利社',
+          isAggregated: true,
+          balance: 6100,
+          totalQuota: 6100,
+          effectiveEnd: '2026-12-31 23:59:59',
+          subItems: [
+            { name: '月度积分赠礼', balance: 3000, totalQuota: 3000, effectiveEnd: '2026-12-31 23:59:59' },
+            { name: '每日登录积分', balance: 100, totalQuota: 100, effectiveEnd: '2027-01-26 23:59:59' },
+            { name: '首登即赠积分礼', balance: 3000, totalQuota: 3000, effectiveEnd: '2027-03-28 03:19:41' },
+          ],
+        }],
+      }],
+    },
+  }
+  const oldFetch = globalThis.fetch
+  globalThis.fetch = async () => new Response(JSON.stringify(portal), {
+    status: 200, headers: { 'Content-Type': 'application/json' },
+  })
+  try {
+    // usage 要读门户凭据：先存一个带门户 cookie 的账号
+    const tok = mkTok({ accountId: 'acc-1' })
+    const saved = saveAccount({
+      token: tok,
+      portal: { operationToken: 'op-token', operToken: 'op-token', userId: 'acc-1', jar: {} },
+    }, storeFile())
+    const auth = { key: saved.key, token: tok }
+    const out = await plugin.auth.usage(async () => auth)
+    expect(out.windows.length).toBe(4)
+    // 主窗口：唯一参与路由的那个
+    const main = out.windows.filter((w) => !w.aside)
+    expect(main.length).toBe(1)
+    expect(main[0].limit).toBe(6100)
+    expect(main[0].runsOutAt).toBe('2026-12-31T15:59:59.000Z')
+    expect(main[0].runsOut).toBe(3000)
+    // 到期量不超过余额：路由算出的紧迫度是真的
+    expect(main[0].runsOut).toBeLessThanOrEqual(main[0].limit)
+    // 展示行：每批一个，带自己的到期日，只显示不参与路由
+    const aside = out.windows.filter((w) => w.aside)
+    expect(aside.length).toBe(3)
+    expect(aside[0].display).toContain('12-31')
+    expect(aside[0].runsOutAt).toBe('2026-12-31T15:59:59.000Z')
+    expect(out.until).toBe('2026-12-31T15:59:59.000Z')
+  } finally {
+    globalThis.fetch = oldFetch
+  }
+})

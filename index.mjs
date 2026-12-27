@@ -49,9 +49,22 @@ function keyOf(auth) {
   return typeof auth?.key === 'string' ? auth.key : ''
 }
 
+/**
+ * 把 ISO 时刻格式化成北京时的「MM-DD 到期」样式。
+ * 厂商的到期时间本来就是北京时间，用北京时显示才不会差一天。
+ */
+function beijingDate(iso) {
+  if (!iso) return ''
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return ''
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit',
+  }).format(d)
+  return parts
+}
+
 /** magpie 的 success 返回形状（两条登录路径共用）。 */
-function successOf(saved) {
-  return {
+function successOf(saved) {  return {
     type: 'success',
     key: keyForAccount(saved.key),
     accountId: String(saved.account.accountId ?? saved.key),
@@ -299,15 +312,64 @@ export default async function TeleAgentLoginPlugin(input = {}) {
         if (!points.ok) {
           return { signIn: 'kept', error: points.error ?? '读取积分失败', windows: [] }
         }
-        const windows = [{
-          name: '积分余额',
-          balance: Number(points.balance ?? 0),
-          unit: '积分',
-          ...(points.expiresAt ? { runsOutAt: points.expiresAt } : {}),
-        }]
+        const windows = []
+        const totalBalance = Number(points.balance ?? 0)
+        const batches = Array.isArray(points.batches) ? points.batches : []
+
+        // 每个批次一个展示行，带它自己的到期日（只显示，不参与路由）。
+        // 这些额度已经包含在下面的主窗口里，单列出来是为了让每批的到期日都看得见。
+        const dated = batches.filter((b) => Number(b.balance ?? 0) > 0)
+        for (const b of dated) {
+          windows.push({
+            name: b.name || '积分批次',
+            display: `${Number(b.balance).toLocaleString()} 积分 · ${beijingDate(b.expiresAt)} 到期`,
+            unit: '积分',
+            aside: true,
+            ...(b.expiresAt ? { runsOutAt: b.expiresAt } : {}),
+          })
+        }
+
+        // 主窗口：整个积分池，唯一参与路由的窗口。
+        //
+        // magpie 只有在一个窗口带上 runsOutAt（到期时刻）+ runsOut（到时损失的量）+
+        // amount/limit（已用/总量）时，才把它当作可路由的额度窗口；只给 balance 的
+        // 窗口走「钱包」分支，只显示余额，永远没有到期日，「到期前用完」也无从下手
+        // （internal/provider/plugin_usage.go 的 quotaOfPlugin）。
+        //
+        // runsOut 取最快到期那批的余额，于是路由算出的紧迫度是真的
+        // （Seat.Lapsing = runsOut/limit，如 3000/6100 = 49%），而不是每批各算一次
+        // 再取最大值那样把紧迫度说满。
+        const totalQuota = dated.reduce((s, b) => s + (Number(b.total ?? b.balance ?? 0) || 0), 0)
+        const limit = totalQuota > 0 ? totalQuota : Math.max(totalBalance, 0)
+        const usedPoints = Math.max(0, limit - totalBalance)
+        const soonest = dated.find((b) => b.expiresAt) ?? null
+        if (limit > 0) {
+          windows.push({
+            name: '积分',
+            used: limit > 0 ? (100 * usedPoints) / limit : 0,
+            amount: usedPoints,
+            limit,
+            display: `${totalBalance.toLocaleString()} / ${limit.toLocaleString()} 积分`,
+            unit: '积分',
+            ...(soonest?.expiresAt
+              ? { runsOutAt: soonest.expiresAt, runsOut: Math.min(Number(soonest.balance ?? 0), totalBalance) }
+              : {}),
+          })
+        } else if (totalBalance > 0) {
+          // 拿不到批次明细：至少把余额和到期日显示出来
+          windows.push({
+            name: '积分',
+            balance: totalBalance,
+            unit: '积分',
+            ...(points.expiresAt ? { runsOutAt: points.expiresAt } : {}),
+          })
+        }
+
         return {
           signIn: 'kept',
           plan: center.ok ? (center.planName ?? undefined) : undefined,
+          balance: totalBalance > 0 ? `${totalBalance.toLocaleString()} 积分` : undefined,
+          ...(points.expiresAt ? { until: points.expiresAt } : {}),
           windows,
         }
       },
